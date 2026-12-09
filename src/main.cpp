@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <delayimp.h>
 #include <string>
+#include <thread>
 
 using namespace winrt;
 using namespace Windows::ApplicationModel;
@@ -38,6 +39,37 @@ using namespace Windows::UI::Core;
 using namespace Microsoft::Web::WebView2::Core;
 
 namespace {
+
+// A launcher in the package may start this app from this module (FlashTopMain, beside wWinMain) and pass this table.
+struct FlashBaseApi {
+    uint32_t size, version;
+    void (*log)(const wchar_t* line);
+    const char* (*av_version_info)();
+    const wchar_t* local_folder;
+    uint8_t* top_base;
+    uint64_t top_size;
+    const wchar_t* top_version;
+    const wchar_t* top_from;
+    void (*mark_good)();
+    void (*set_crash_filter)(long (*filter)(void* exception_pointers));
+};
+const FlashBaseApi* g_gvBase = nullptr;
+
+// how the last run ended (LocalState\run_state.txt): running, closed, suspended or crashed
+void RunState(const char* state)
+{
+    try {
+        std::wstring path = std::wstring(ApplicationData::Current().LocalFolder().Path()) + L"\\run_state.txt";
+        HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(f, state, (DWORD)strlen(state), &w, nullptr);
+            FlushFileBuffers(f);
+            CloseHandle(f);
+        }
+    } catch (...) {
+    }
+}
 
 const wchar_t kHost[] = L"https://flash.gamevault";
 
@@ -105,6 +137,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void Initialize(CoreApplicationView const& view)
     {
         view.Activated({ this, &App::OnActivated });
+        CoreApplication::Suspending([](auto&&, auto&&) { RunState("suspended"); });
+        CoreApplication::Resuming([](auto&&, auto&&) { RunState("running"); });
     }
 
     void Load(hstring const&) {}
@@ -269,6 +303,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 m_quitting = true;
                 Log(L"View + Menu: back to Game Vault");
                 Windows::System::Launcher::LaunchUriAsync(Uri(L"gamevault:?from=flash"));
+                RunState("closed");
                 CoreApplication::Exit();
             }
             return;
@@ -401,12 +436,18 @@ LONG WINAPI LastChance(EXCEPTION_POINTERS* e)
     wchar_t msg[128];
     swprintf(msg, 128, L"CRASH %08X at %p", (unsigned)e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
     Log(msg);
+    RunState("crashed");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     SetUnhandledExceptionFilter(LastChance);
+    if (g_gvBase && g_gvBase->version >= 2 && g_gvBase->set_crash_filter)   // Windows skips a filter in this module then
+        g_gvBase->set_crash_filter([](void* p) -> long { return LastChance(static_cast<EXCEPTION_POINTERS*>(p)); });
+    RunState("running");
+    if (g_gvBase && g_gvBase->version >= 2 && g_gvBase->mark_good)
+        std::thread([] { Sleep(45000); g_gvBase->mark_good(); }).detach();
     AddVectoredExceptionHandler(1, DelayLoadStandIn);
     // CoreApplication::Run makes the window's thread itself: this one must stay in the multithreaded apartment
     // (single-threaded here failed every start on the console, before anything was logged)
@@ -418,4 +459,10 @@ int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         Log(L"could not start: " + std::wstring(e.message()));
     }
     return 0;
+}
+
+extern "C" __declspec(dllexport) int FlashTopMain(const FlashBaseApi* api)
+{
+    g_gvBase = api;
+    return wWinMain(nullptr, nullptr, nullptr, 0);
 }
